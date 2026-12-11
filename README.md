@@ -8,6 +8,7 @@ O objetivo do projeto foi criar uma plataforma de jogos retrô, com diversos jog
 
 ATENÇÃO!!
 (EXECUTE O PROGRAMA NO ARQUIVO MAIN.PY)
+(INSTALE O PYGAME)
 
 
 FUNCIONAMENTO E VULNERABILIDADES:
