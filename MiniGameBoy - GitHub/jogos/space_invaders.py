@@ -3,6 +3,7 @@
 Interface usada pelo main.py: iniciar(), tratar_evento(evento) e
 desenhar(tela, fonte_titulo, fonte_pixel, fonte_pequena).
 """
+import array
 import inspect
 import json
 import math
@@ -25,7 +26,12 @@ DURACAO_ESCUDO = 5.0
 DURACAO_BUFF = 7.0
 MAX_VIDAS = 10
 LINHA_INVASAO = 430
-ARQUIVO_PERFIS = os.path.join("sistemas", "perfis_space_invaders.json")
+MAX_PARTICULAS = 400
+MAX_EXPLOSOES = 40
+
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJETO_DIR = os.path.abspath(os.path.join(_BASE_DIR, ".."))
+ARQUIVO_PERFIS = os.path.join(_PROJETO_DIR, "sistemas", "perfis_space_invaders.json")
 
 FUNDO = (8, 8, 28)
 PRETO = (4, 4, 10)
@@ -110,6 +116,15 @@ TIPOS = {
     "EXPLOSIVO": (2, 65, (255, 110, 70), 30, 2),
 }
 
+SUBTIPOS_MINICHEFE = (
+    "INTERCEPTOR",
+    "GÁRGULA",
+    "BASTIÃO",
+    "VÓRTICE",
+    "PULSAR",
+    "MIRAGEM",
+)
+
 # (nome, cor_principal, cor_secundaria, vida_fase1, intervalo_tiro, estilo_tiro)
 CHEFES = [
     ("VANGUARDA", ROSA, ROXO, 90, 1.05, "leque5"),
@@ -133,6 +148,79 @@ estado = {}
 escolha = [0]
 escolha_sec = [0]
 perfis_cache = {}
+_perfis_carregados = False
+_contador_minichefe = 0
+_sons = {}
+_rng_som = random.Random(42026)
+
+
+def _sintetizar_som(duracao, freq_ini, freq_fim, ruido=0.0, forca=0.45, onda="seno"):
+    init = pygame.mixer.get_init()
+    if not init or init[1] != -16:
+        return None
+    taxa, _, canais = init
+    amostras = array.array("h")
+    fase_onda = 0.0
+    n = max(1, int(taxa * duracao))
+    for i in range(n):
+        p = i / max(1, n)
+        freq = freq_ini + (freq_fim - freq_ini) * p
+        fase_onda += math.tau * freq / taxa
+        if onda == "quadrada":
+            base = 1.0 if math.sin(fase_onda) >= 0 else -1.0
+        elif onda == "serra":
+            base = 2.0 * ((fase_onda / math.tau) % 1.0) - 1.0
+        else:
+            base = math.sin(fase_onda)
+        v = base * (1.0 - ruido) + _rng_som.uniform(-1.0, 1.0) * ruido
+        ataque = min(1.0, i / max(1, min(220, n // 4)))
+        decair = min(1.0, (n - i) / max(1, n * 0.65))
+        amostra = int(max(-32767, min(32767, v * ataque * decair * forca * 32000)))
+        amostras.extend([amostra] * canais)
+    return pygame.mixer.Sound(buffer=amostras.tobytes())
+
+
+def _criar_sons():
+    if _sons or not pygame.mixer.get_init() or pygame.mixer.get_init()[1] != -16:
+        return
+    receita = {
+        "tiro_NORMAL": (0.08, 760, 240, 0.15, 0.32, "quadrada"),
+        "tiro_RÁPIDO": (0.06, 980, 420, 0.10, 0.28, "quadrada"),
+        "tiro_DUPLO": (0.09, 680, 290, 0.20, 0.34, "serra"),
+        "tiro_TRIPLO": (0.11, 620, 220, 0.25, 0.36, "serra"),
+        "tiro_DOZE": (0.17, 260, 65, 0.78, 0.45, "serra"),
+        "tiro_CANHÃO": (0.20, 190, 48, 0.55, 0.48, "serra"),
+        "tiro_ONDA": (0.13, 520, 880, 0.08, 0.34, "seno"),
+        "tiro_drone": (0.05, 1120, 560, 0.05, 0.20, "quadrada"),
+        "explosao_inimigo": (0.14, 240, 55, 0.75, 0.38, "serra"),
+        "explosao_grande": (0.34, 150, 32, 0.90, 0.55, "serra"),
+        "dano_jogador": (0.24, 185, 52, 0.45, 0.50, "serra"),
+        "escudo_bloqueio": (0.12, 440, 720, 0.05, 0.36, "seno"),
+        "item": (0.16, 460, 960, 0.0, 0.38, "seno"),
+        "powerup": (0.24, 390, 920, 0.0, 0.42, "seno"),
+        "laser": (0.38, 1200, 180, 0.25, 0.44, "serra"),
+        "ricochete": (0.14, 840, 1240, 0.05, 0.32, "seno"),
+        "bumerangue": (0.18, 540, 310, 0.15, 0.34, "seno"),
+        "campo": (0.26, 320, 140, 0.10, 0.36, "seno"),
+        "drones_hab": (0.20, 580, 860, 0.12, 0.34, "quadrada"),
+        "buff": (0.22, 480, 1080, 0.05, 0.38, "seno"),
+        "vitoria": (0.45, 440, 880, 0.0, 0.45, "seno"),
+        "game_over": (0.50, 260, 55, 0.25, 0.48, "serra"),
+    }
+    for chave, args in receita.items():
+        som = _sintetizar_som(*args)
+        if som is not None:
+            som.set_volume(0.55)
+            _sons[chave] = som
+
+
+def _tocar_som(chave, volume=0.55):
+    if not _sons:
+        _criar_sons()
+    som = _sons.get(chave)
+    if som is not None:
+        som.set_volume(max(0.0, min(1.0, volume)))
+        som.play()
 
 
 def _nome_jogador_ativo():
@@ -146,20 +234,43 @@ def _nome_jogador_ativo():
     return "PILOTO_1"
 
 
-def _carregar_perfis():
-    global perfis_cache
-    if perfis_cache:
+def _normalizar_perfil(dados_perfil):
+    if not isinstance(dados_perfil, dict):
+        return {"fase_max": 1, "desbloqueadas": [0]}
+    fase_max = dados_perfil.get("fase_max", 1)
+    if not isinstance(fase_max, int) or fase_max < 1:
+        fase_max = 1
+    desb_raw = dados_perfil.get("desbloqueadas", [0])
+    desb = {0}
+    if isinstance(desb_raw, list):
+        for item in desb_raw:
+            if isinstance(item, int) and 0 <= item < len(NAVES):
+                desb.add(item)
+    for idx, (_, _, _, req_fase) in enumerate(NAVES):
+        if fase_max >= req_fase:
+            desb.add(idx)
+    return {"fase_max": fase_max, "desbloqueadas": sorted(desb)}
+
+
+def _carregar_perfis(forcar_disco=False):
+    global perfis_cache, _perfis_carregados
+    if _perfis_carregados and not forcar_disco:
         return perfis_cache
     try:
         if os.path.exists(ARQUIVO_PERFIS):
             with open(ARQUIVO_PERFIS, "r", encoding="utf-8") as arq:
                 dados = json.load(arq)
                 if isinstance(dados, dict):
-                    perfis_cache = dados
+                    perfis_cache = {
+                        str(k): _normalizar_perfil(v)
+                        for k, v in dados.items()
+                    }
+                    _perfis_carregados = True
                     return perfis_cache
     except (OSError, ValueError, TypeError):
         pass
     perfis_cache = {}
+    _perfis_carregados = True
     return perfis_cache
 
 
@@ -173,7 +284,7 @@ def _salvar_perfis():
 
 
 def _perfil_atual():
-    perfis = _carregar_perfis()
+    perfis = _carregar_perfis(forcar_disco=False)
     chave = _nome_jogador_ativo()
     if chave not in perfis:
         perfis[chave] = {"fase_max": 1, "desbloqueadas": [0]}
@@ -181,20 +292,25 @@ def _perfil_atual():
     return perfis[chave]
 
 
-def _sincronizar_desbloqueios_por_fase(fase_alcancada):
-    perfil = _perfil_atual()
-    perfil["fase_max"] = max(perfil.get("fase_max", 1), fase_alcancada)
+def _sincronizar_desbloqueios_por_fase(fase_alcancada, forcar_disco=False):
+    perfis = _carregar_perfis(forcar_disco=forcar_disco)
+    chave = _nome_jogador_ativo()
+    perfil_anterior = perfis.get(chave)
+    perfil = _normalizar_perfil(perfil_anterior)
+    fase_segura = max(1, int(fase_alcancada))
+    nova_fase_max = max(perfil.get("fase_max", 1), fase_segura)
     desb = set(perfil.get("desbloqueadas", [0]))
     desb.add(0)
     for idx, (_, _, _, req_fase) in enumerate(NAVES):
-        if fase_alcancada >= req_fase:
+        if nova_fase_max >= req_fase:
             desb.add(idx)
-    perfil["desbloqueadas"] = sorted(desb)
-    _salvar_perfis()
+    novo_perfil = {"fase_max": nova_fase_max, "desbloqueadas": sorted(desb)}
+    if perfil_anterior != novo_perfil:
+        perfis[chave] = novo_perfil
+        _salvar_perfis()
 
 
 def _nave_desbloqueada(idx):
-    _sincronizar_desbloqueios_por_fase(1)
     return idx in _perfil_atual().get("desbloqueadas", [0])
 
 
@@ -223,7 +339,8 @@ def _armas_desbloqueadas():
 
 def iniciar():
     """Abre a tela de configuração respeitando o perfil do nome do jogador."""
-    _sincronizar_desbloqueios_por_fase(1)
+    _criar_sons()
+    _sincronizar_desbloqueios_por_fase(1, forcar_disco=True)
     if not _nave_desbloqueada(escolha[0]):
         escolha[0] = 0
     estado.clear()
@@ -236,7 +353,9 @@ def iniciar():
 
 
 def _nova_partida():
-    _sincronizar_desbloqueios_por_fase(1)
+    global _contador_minichefe
+    _contador_minichefe = 0
+    _sincronizar_desbloqueios_por_fase(1, forcar_disco=False)
     if not _nave_desbloqueada(escolha[0]):
         escolha[0] = 0
     estado.update(
@@ -280,6 +399,7 @@ def _nova_partida():
 
 
 def _criar(tipo, x, y, w=34, h=24, sub=False, mini=False):
+    global _contador_minichefe
     fase = estado["onda"]
     i = Inimigo(x, y, w, h)
     i.tipo = tipo
@@ -299,6 +419,7 @@ def _criar(tipo, x, y, w=34, h=24, sub=False, mini=False):
     i.camaleao_modo = 0
     i.fase_chefe = 1
     i.es_mini = mini
+    i.subtipo_mini = SUBTIPOS_MINICHEFE[_contador_minichefe % len(SUBTIPOS_MINICHEFE)]
 
     if tipo == "CHEFE":
         idx_chefe = min(len(CHEFES) - 1, (fase // 10) - 1)
@@ -307,6 +428,7 @@ def _criar(tipo, x, y, w=34, h=24, sub=False, mini=False):
         ciclo = max(0, (fase - 10) // 100)
         i.vida = int(base_vida * (1.10 + 0.35 * ciclo))
     elif tipo == "MINICHEFE":
+        _contador_minichefe += 1
         extra_m = max(0, (fase - 5) // 5) * 3 + max(0, fase - 50) * 2
         i.vida = 10 + extra_m
     elif sub:
@@ -380,13 +502,13 @@ def _rodada_especial():
     _preparar("especial")
     fase = estado["onda"]
     estado["fila"] = min(42, 14 + fase // 2)
-    estado["mini_fila"] = 2 if fase < 25 else (3 if fase < 60 else 4)
+    estado["mini_fila"] = 3 if fase < 25 else (4 if fase < 60 else 6)
     estado["surgir"] = max(0.24, 1.10 - 0.01 * fase)
 
 
 def _nova_formacao():
     fase = estado["onda"]
-    _sincronizar_desbloqueios_por_fase(fase)
+    _sincronizar_desbloqueios_por_fase(fase, forcar_disco=False)
 
     if fase % 10 == 0:
         _preparar("chefe")
@@ -439,11 +561,11 @@ def _salvar():
     if estado.get("salvo", True):
         return
     estado["salvo"] = True
-    if estado["pontos"] > 0:
+    if estado.get("pontos", 0) > 0:
         try:
             _registrar_recorde_seguro("space_invaders", int(estado["pontos"]), _nome_jogador_ativo())
-        except (OSError, ValueError, TypeError) as erro:
-            print("Erro ao salvar recorde:", erro)
+        except (OSError, ValueError, TypeError):
+            pass
 
 
 def tratar_evento(evento):
@@ -475,6 +597,7 @@ def tratar_evento(evento):
             if _nave_desbloqueada(escolha[0]):
                 _nova_partida()
     elif fase_jogo == "powerup" and tecla in (pygame.K_1, pygame.K_2, pygame.K_3):
+        _tocar_som("powerup", 0.50)
         if tecla == pygame.K_1:
             estado["dano"] += 1
         elif tecla == pygame.K_2:
@@ -483,6 +606,7 @@ def tratar_evento(evento):
             estado["cadencia"] = max(0.30, estado["cadencia"] * 0.85)
         if estado["onda"] >= MAX_FASE:
             estado["fase"] = "vitoria"
+            _tocar_som("vitoria", 0.55)
             _salvar()
         else:
             estado["fase"] = "jogo"
@@ -508,17 +632,20 @@ def _usar_habilidade_r():
     if hab == 4:
         if e["bombas"] > 0:
             e["bombas"] -= 1
+            _tocar_som("bumerangue", 0.48)
             for ang in (-0.16, 0.0, 0.16):
                 vx, vy = _girar(410 * math.sin(ang), -410 * math.cos(ang))
                 e["granadas"].append([e["x"], e["y"], vx, vy, 0.72, True])
     elif hab == 2:
         if e["energia"] >= 100:
             e["energia"] = 0
+            _tocar_som("bumerangue", 0.48)
             vx, vy = _girar(0, -370)
             e["clusters"].append([e["x"], e["y"], vx, vy, 0.65])
     elif hab == 3:
         if e["energia"] >= 100:
             e["energia"] = 0
+            _tocar_som("bumerangue", 0.46)
             for lado, giro in ((-1, 1.0), (1, -1.0)):
                 vx, vy = _girar(lado * 240, -360)
                 e["bumerangues"].append([e["x"], e["y"], vx, vy, 2.4, 0.0, giro])
@@ -526,10 +653,13 @@ def _usar_habilidade_r():
         e["energia"] = 0
         if hab == 0:
             e["laser"], e["tick"] = 2.4, 0.0
+            _tocar_som("laser", 0.52)
             if e["vidas"] < MAX_VIDAS:
                 e["vidas"] += 1
+                _tocar_som("item", 0.42)
                 _particulas(e["x"], e["y"], VERDE, 20)
         else:
+            _tocar_som("ricochete", 0.46)
             for vx in (-390, -195, 0, 195, 390):
                 e["ricochetes"].append([e["x"], e["y"], *_girar(vx, -395), 6.8])
 
@@ -542,18 +672,25 @@ def _usar_habilidade_c():
     sec = _habilidade_c_atual()
     if sec == 0:
         e["campo_tempo"] = 3.8
+        _tocar_som("campo", 0.45)
         _particulas(e["x"], e["y"], CIANO, 24)
     elif sec == 1:
         e["drones_tempo"] = 6.0
+        _tocar_som("drones_hab", 0.45)
         _particulas(e["x"], e["y"], AMARELO, 22)
     else:
         e["buff_tempo"] = DURACAO_BUFF
+        _tocar_som("buff", 0.48)
         _particulas(e["x"], e["y"], ROSA, 26)
 
 
 def _particulas(x, y, cor, quantidade=10):
-    for _ in range(quantidade):
-        estado["particulas"].append([
+    particulas = estado["particulas"]
+    espaco = MAX_PARTICULAS - len(particulas)
+    if espaco <= 0:
+        return
+    for _ in range(min(quantidade, espaco)):
+        particulas.append([
             x,
             y,
             random.uniform(-160, 160),
@@ -561,6 +698,13 @@ def _particulas(x, y, cor, quantidade=10):
             random.uniform(0.2, 0.65),
             cor,
         ])
+
+
+def _registrar_explosao(x, y, duracao, raio):
+    explosoes = estado["explosoes"]
+    if len(explosoes) >= MAX_EXPLOSOES:
+        explosoes.pop(0)
+    explosoes.append([x, y, duracao, raio])
 
 
 def _sumonar_inimigos_chefe(chefe, fase):
@@ -589,6 +733,7 @@ def _destruir(inimigo):
         ciclo = max(0, (fase - 10) // 100)
         inimigo.vida = int(base_vida * 1.25 * (1.0 + 0.35 * ciclo))
         inimigo.maxima = inimigo.vida
+        _tocar_som("explosao_grande", 0.58)
         _particulas(*inimigo.center, AMARELO, 65)
         _sumonar_inimigos_chefe(inimigo, fase)
         return
@@ -611,11 +756,13 @@ def _destruir(inimigo):
             e["inimigos"].append(filho)
 
     if inimigo.tipo == "EXPLOSIVO":
-        e["explosoes"].append([inimigo.centerx, inimigo.centery, 0.28, 90])
+        _registrar_explosao(inimigo.centerx, inimigo.centery, 0.28, 90)
+        _tocar_som("explosao_grande", 0.52)
         for vx, vy in ((-185, -125), (185, -125), (-185, 150), (185, 150)):
             e["tiros_inimigos"].append([inimigo.centerx, inimigo.centery, vx, vy])
 
     chefe = inimigo.tipo in ("CHEFE", "MINICHEFE")
+    _tocar_som("explosao_grande" if inimigo.tipo == "CHEFE" else "explosao_inimigo", 0.56 if chefe else 0.34)
     _particulas(
         *inimigo.center,
         AMARELO if chefe else TIPOS[inimigo.tipo][2],
@@ -641,12 +788,14 @@ def _perder_vida():
     if e["escudo_tempo"] > 0:
         e["escudo_tempo"] = max(0.0, e["escudo_tempo"] - 1.0)
         e["invulneravel"] = 0.65
+        _tocar_som("escudo_bloqueio", 0.48)
         _particulas(e["x"], e["y"], CIANO, 18)
         return
     e["vidas"] -= 1
     e["arma"] = "NORMAL"
     e["tempo_arma"] = 0.0
     e["invulneravel"] = 1.45 if e["onda"] >= 10 else 1.85
+    _tocar_som("dano_jogador", 0.56)
     _particulas(e["x"], e["y"], AMARELO, 28)
 
 
@@ -656,11 +805,21 @@ def _dano(inimigo, valor, de_cima=False, de_lado=False):
     if inimigo.tipo == "FANTASMA" and inimigo.inv_fase == 1:
         _particulas(*inimigo.center, BRANCO, 3)
         return
+    if inimigo.tipo == "MINICHEFE":
+        sub_m = getattr(inimigo, "subtipo_mini", "INTERCEPTOR")
+        if sub_m == "MIRAGEM" and inimigo.inv_fase == 1:
+            _particulas(*inimigo.center, LILAS, 4)
+            return
+        if sub_m == "BASTIÃO" and not inimigo.mergulho and (de_cima or de_lado):
+            valor = max(1, valor // 2)
+            _particulas(inimigo.centerx, inimigo.centery, CIANO, 4)
     if inimigo.tipo == "ESCUDEIRO" and inimigo.escudo > 0 and de_cima and not inimigo.mergulho:
         inimigo.escudo -= 1
+        _tocar_som("escudo_bloqueio", 0.30)
         _particulas(inimigo.centerx, inimigo.top, CIANO, 6)
         return
     if inimigo.tipo == "ESCUDADO" and de_lado and not inimigo.mergulho:
+        _tocar_som("escudo_bloqueio", 0.28)
         _particulas(*inimigo.center, AZUL, 5)
         return
 
@@ -676,7 +835,8 @@ def _dano(inimigo, valor, de_cima=False, de_lado=False):
 
 
 def _explodir(x, y, raio_base=110, extra_dano=0):
-    estado["explosoes"].append([x, y, 0.35, raio_base])
+    _registrar_explosao(x, y, 0.35, raio_base)
+    _tocar_som("explosao_grande", 0.52)
     for i in estado["inimigos"][:]:
         perto = (max(i.left, min(x, i.right)), max(i.top, min(y, i.bottom)))
         if math.dist((x, y), perto) <= raio_base:
@@ -731,6 +891,7 @@ def _atualizar(dt):
     if teclas[pygame.K_SPACE] and e["recarga"] <= 0:
         cad_buff = 0.75 if e["buff_tempo"] > 0 else 1.0
         e["recarga"] = intervalo * e["cadencia"] * cad_buff
+        _tocar_som(f"tiro_{e['arma']}", 0.34)
         for idx_p, (lado, a) in enumerate(zip(lados, aberturas)):
             ox, oy = _girar(lado, -22)
             vx, vy = _girar(vel_tiro * math.sin(a), -vel_tiro * math.cos(a))
@@ -739,6 +900,7 @@ def _atualizar(dt):
                 e["dano"] + extra, cor, raio_t, padrao_arma, idx_p * 1.4, vx,
             ])
         if e["drones_tempo"] > 0:
+            _tocar_som("tiro_drone", 0.22)
             for d_x in (-38, 38):
                 ox, oy = _girar(d_x, -14)
                 vx, vy = _girar(0, -vel_tiro)
@@ -766,6 +928,13 @@ def _atualizar(dt):
                 if 1.0 < dist_m < 145.0:
                     tiro[2] += (dx_m / dist_m) * 260.0 * dt
                     tiro[3] += (dy_m / dist_m) * 130.0 * dt
+            elif im.tipo == "MINICHEFE" and getattr(im, "subtipo_mini", "") == "VÓRTICE":
+                dx_v = im.centerx - tiro[0]
+                dy_v = im.centery - tiro[1]
+                dist_v = math.hypot(dx_v, dy_v)
+                if 2.0 < dist_v < 155.0:
+                    tiro[2] += (dx_v / dist_v) * 220.0 * dt
+                    tiro[3] += (dy_v / dist_v) * 140.0 * dt
 
         r = tiro[6] + (2 if e["buff_tempo"] > 0 else 0)
         area = pygame.Rect(int(tiro[0]) - r, int(tiro[1]) - r, r * 2, r * 2)
@@ -887,7 +1056,15 @@ def _atualizar(dt):
                 if 1.0 < dist_b < 130.0:
                     b[0] += (dx_b / dist_b) * 85.0 * dt
                     b[1] += (dy_b / dist_b) * 85.0 * dt
+            elif im.tipo == "MINICHEFE" and getattr(im, "subtipo_mini", "") == "VÓRTICE":
+                dx_v = im.centerx - b[0]
+                dy_v = im.centery - b[1]
+                dist_v = math.hypot(dx_v, dy_v)
+                if 2.0 < dist_v < 145.0:
+                    b[0] += (dx_v / dist_v) * 75.0 * dt
+                    b[1] += (dy_v / dist_v) * 75.0 * dt
         if math.dist(b[:2], (e["x"], e["y"])) < 36:
+            _tocar_som("item", 0.44)
             if b[2] == "VIDA":
                 e["vidas"] = min(MAX_VIDAS, e["vidas"] + 1)
                 _particulas(e["x"], e["y"], VERDE, 16)
@@ -906,11 +1083,13 @@ def _atualizar(dt):
     )
     if e["vidas"] <= 0 or invadiu:
         e["fase"] = "fim"
+        _tocar_som("game_over", 0.52)
         _salvar()
     elif not e["inimigos"] and not e["fila"] and not e["mini_fila"] and not e["bolhas"]:
         if e["modo"] == "chefe":
             if e["onda"] >= MAX_FASE:
                 e["fase"] = "vitoria"
+                _tocar_som("vitoria", 0.55)
                 _salvar()
             else:
                 _rodada_especial()
@@ -919,6 +1098,7 @@ def _atualizar(dt):
         else:
             if e["onda"] >= MAX_FASE:
                 e["fase"] = "vitoria"
+                _tocar_som("vitoria", 0.55)
                 _salvar()
             else:
                 e["onda"] += 1
@@ -933,6 +1113,39 @@ def _perseguir(i, dt, velocidade):
     i.fx = max(15, min(LARGURA - 15, i.fx + i.vx * dt))
     i.fy = max(55, min(ALTURA - 15, i.fy + i.vy * dt))
     i.center = (round(i.fx), round(i.fy))
+
+
+def _disparo_minichefe(mini, vy):
+    sub_m = getattr(mini, "subtipo_mini", "INTERCEPTOR")
+    cx, by = mini.centerx, mini.bottom
+    if sub_m == "GÁRGULA":
+        mini.mergulho = True
+        mini.fx, mini.fy = float(mini.centerx), float(mini.centery)
+        mini.vx, mini.vy = 0.0, 140.0
+        for vx in (-120, 0, 120):
+            estado["tiros_inimigos"].append([cx, by, vx, vy * 0.95])
+    elif sub_m == "BASTIÃO":
+        for vx in (-110, 0, 110):
+            estado["tiros_inimigos"].append([cx, by, vx, vy * 0.95])
+    elif sub_m == "VÓRTICE":
+        for vx in (-130, 0, 130):
+            estado["tiros_inimigos"].append([cx, by, vx, vy * 0.9])
+    elif sub_m == "PULSAR":
+        vel_p = vy * 0.85
+        for ang in (-1.1, -0.65, -0.22, 0.22, 0.65, 1.1):
+            estado["tiros_inimigos"].append([
+                cx, mini.centery,
+                math.sin(ang) * vel_p,
+                math.cos(ang) * vel_p,
+            ])
+    elif sub_m == "MIRAGEM":
+        for ox, vx in ((-12, -85), (12, 85)):
+            estado["tiros_inimigos"].append([cx + ox, by, vx, vy * 1.02])
+    else:  # INTERCEPTOR
+        for vx in (-150, -75, 0, 75, 150):
+            estado["tiros_inimigos"].append([cx, by, vx, vy * 0.92])
+        mir_m = max(-210, min(210, (estado["x"] - cx) * 0.7))
+        estado["tiros_inimigos"].append([cx, by, mir_m, vy * 1.1])
 
 
 def _disparo_chefe(chefe, fase):
@@ -1010,16 +1223,65 @@ def _mover_inimigos(dt):
 
     if e["modo"] == "chefe":
         e["tiro_inimigo"] -= dt
+        agora_s = pygame.time.get_ticks() * 0.001
         for c in e["inimigos"]:
+            idx = getattr(c, "chefe_idx", 0)
             fase2 = getattr(c, "fase_chefe", 1) == 2
             vel_chefe = (65 + 1.2 * fase) if fase < 10 else min(195, 88 + (fase - 10) * 1.1)
             if fase2:
                 vel_chefe *= 1.25
-            c.x += e["direcao"] * round(vel_chefe * dt)
+
+            mult_x = 1.0
+            amp_y = 0.0
+            freq_y = 2.0
+            if idx == 0:  # VANGUARDA: patrulha ágil com leve onda vertical
+                mult_x = 1.15
+                amp_y = 14.0
+                freq_y = 2.4
+            elif idx == 1:  # GORGONA: deslizamento serpentino
+                mult_x = 1.05
+                amp_y = 24.0
+                freq_y = 3.2
+            elif idx == 2:  # TITÃ DE FERRO: avanço pesado e cadenciado
+                mult_x = 0.82
+                amp_y = 8.0
+                freq_y = 1.4
+            elif idx == 3:  # ESPECTRO: flutuação etérea
+                mult_x = 0.95
+                amp_y = 22.0
+                freq_y = 2.1
+            elif idx == 4:  # COLOSSO: marcha firme
+                mult_x = 0.85
+                amp_y = 6.0
+                freq_y = 1.6
+            elif idx == 5:  # HIDRA: balanço alternado das cabeças
+                mult_x = 1.08
+                amp_y = 18.0
+                freq_y = 2.8
+            elif idx == 6:  # SOBRECARGA: vibração elétrica
+                mult_x = 1.22
+                amp_y = 12.0
+                freq_y = 5.5
+            elif idx == 7:  # LEVIATÃ: nado amplo em ondas longas
+                mult_x = 1.02
+                amp_y = 26.0
+                freq_y = 1.8
+            elif idx == 8:  # ARQUONTE: flutuação arcana
+                mult_x = 0.96
+                amp_y = 20.0
+                freq_y = 2.3
+            else:  # SOBERANO DO VAZIO: domínio imponente
+                mult_x = 1.18
+                amp_y = 22.0
+                freq_y = 2.6
+
+            c.x += e["direcao"] * round(vel_chefe * mult_x * dt)
+            base_y = 75 + int(math.sin(agora_s * freq_y + idx) * amp_y)
+            c.y = max(48, min(145, base_y))
+
             if c.right >= LARGURA - 15 or c.left <= 15:
                 e["direcao"] = 1 if c.left <= 15 else -1
             if e["tiro_inimigo"] <= 0:
-                idx = getattr(c, "chefe_idx", 0)
                 intervalo_c = CHEFES[idx][4]
                 if fase >= 10:
                     intervalo_c = max(0.36, intervalo_c - (fase - 10) * 0.0045)
@@ -1041,7 +1303,12 @@ def _mover_inimigos(dt):
                     vy_r = min(410, 220 + (fase - 10) * 1.8)
                     e["tiros_inimigos"].append([i.centerx, i.bottom, 0.0, vy_r])
 
-            if i.tipo == "TELEPORTE" and e["aviso"] <= 0:
+            if i.tipo == "MINICHEFE" and getattr(i, "subtipo_mini", "") == "MIRAGEM" and e["aviso"] <= 0:
+                i.timer_acao -= dt
+                if i.timer_acao <= 0:
+                    i.inv_fase = 1 - i.inv_fase
+                    i.timer_acao = 0.95 if i.inv_fase == 1 else 1.9
+            elif i.tipo == "TELEPORTE" and e["aviso"] <= 0:
                 i.timer_tp -= dt
                 if i.timer_tp <= 0:
                     i.timer_tp = random.uniform(1.6, 3.2) if fase >= 10 else random.uniform(2.6, 4.2)
@@ -1143,10 +1410,7 @@ def _mover_inimigos(dt):
             vy = min(490, 340 + (fase - 50) * 2.6)
 
         if a.tipo == "MINICHEFE":
-            for vx in (-150, -75, 0, 75, 150):
-                e["tiros_inimigos"].append([a.centerx, a.bottom, vx, vy * 0.92])
-            mir_m = max(-210, min(210, (e["x"] - a.centerx) * 0.7))
-            e["tiros_inimigos"].append([a.centerx, a.bottom, mir_m, vy * 1.1])
+            _disparo_minichefe(a, vy)
         elif a.tipo == "BOMBARDEIRO":
             for vx in (-135, -45, 45, 135):
                 e["tiros_inimigos"].append([a.centerx, a.bottom, vx, vy * 0.86])
@@ -1282,54 +1546,142 @@ def _nave(sup, modelo, x, y, angulo=0.0, silhueta=False, escala=1.0):
     sup.blit(img, img.get_rect(center=(int(x), int(y))))
 
 
-def _inimigo(sup, i):
-    t = pygame.time.get_ticks() // 250 % 2
-    if i.tipo == "CHEFE":
-        idx = getattr(i, "chefe_idx", 0)
-        fase2 = getattr(i, "fase_chefe", 1) == 2
-        nome_c, cor_c, cor_sec, _, _, _ = CHEFES[idx]
-        cor_ativa = AMARELO if fase2 else cor_c
-        cor_sec_ativa = ROSA if fase2 else cor_sec
+def _desenhar_minichefe(sup, i):
+    cx, cy = i.centerx, i.centery
+    agora_ms = pygame.time.get_ticks()
+    pulso = 0.85 + 0.15 * math.sin(agora_ms * 0.01)
+    subtipo = getattr(i, "subtipo_mini", "INTERCEPTOR")
+    cor_barra = ROSA
 
-        pygame.draw.ellipse(sup, [c // 2 for c in cor_sec_ativa], i)
-        pygame.draw.ellipse(sup, cor_ativa, i, 4)
-        pygame.draw.ellipse(sup, cor_sec_ativa, (i.x + 44, i.y - 16, 76, 48))
-        pygame.draw.ellipse(sup, BRANCO, (i.x + 44, i.y - 16, 76, 48), 2)
-        for lado, ponta in ((i.left, -1), (i.right, 1)):
+    if subtipo == "GÁRGULA":
+        cor_barra = ROXO
+        for lado in (-1, 1):
+            pygame.draw.polygon(
+                sup,
+                (115, 35, 175),
+                [
+                    (cx + lado * 12, i.top + 6),
+                    (cx + lado * 32, i.top - 7),
+                    (cx + lado * 22, i.bottom - 2),
+                ],
+            )
+            pygame.draw.polygon(
+                sup,
+                LILAS,
+                [
+                    (cx + lado * 12, i.top + 6),
+                    (cx + lado * 32, i.top - 7),
+                    (cx + lado * 22, i.bottom - 2),
+                ],
+                2,
+            )
+        corpo = [(cx, i.top + 1), (i.right - 3, cy), (cx + 12, i.bottom - 1), (cx - 12, i.bottom - 1), (i.left + 3, cy)]
+        pygame.draw.polygon(sup, (55, 18, 85), corpo)
+        pygame.draw.polygon(sup, ROXO, corpo, 3)
+        pygame.draw.circle(sup, ROSA, (cx, cy), max(4, int(6 * pulso)))
+        pygame.draw.circle(sup, BRANCO, (cx, cy - 1), 2)
+
+    elif subtipo == "BASTIÃO":
+        cor_barra = CIANO
+        pygame.draw.rect(sup, (22, 55, 85), i.inflate(6, 2), border_radius=6)
+        pygame.draw.rect(sup, CIANO, i.inflate(6, 2), 3, border_radius=6)
+        pygame.draw.rect(sup, (45, 110, 155), i.inflate(-8, -8), border_radius=4)
+        for ox in (-12, 0, 12):
+            pygame.draw.rect(sup, AZUL, (cx + ox - 3, i.bottom - 2, 6, 6))
+        pygame.draw.rect(sup, AMARELO, (cx - 8, cy - 4, 16, 8), border_radius=2)
+        pygame.draw.rect(sup, BRANCO, (cx - 4, cy - 2, 8, 4))
+
+    elif subtipo == "VÓRTICE":
+        cor_barra = VERDE
+        pygame.draw.circle(sup, (25, 70, 55), (cx, cy), 19)
+        pygame.draw.circle(sup, VERDE, (cx, cy), 19, 3)
+        ang = agora_ms * 0.006
+        for k in range(4):
+            a = ang + k * (math.tau / 4)
+            px = cx + int(math.cos(a) * 12)
+            py = cy + int(math.sin(a) * 10)
+            pygame.draw.circle(sup, CIANO, (px, py), 4)
+        pygame.draw.circle(sup, AMARELO, (cx, cy), max(4, int(6 * pulso)))
+
+    elif subtipo == "PULSAR":
+        cor_barra = AMARELO
+        pygame.draw.circle(sup, (95, 25, 55), (cx, cy), 18)
+        pygame.draw.circle(sup, ROSA, (cx, cy), 18, 3)
+        pygame.draw.circle(sup, AMARELO, (cx, cy), max(5, int(10 * pulso)), 2)
+        for dx_p, dy_p in ((-14, 0), (14, 0), (0, -12), (0, 12)):
+            pygame.draw.rect(sup, AMARELO, (cx + dx_p - 2, cy + dy_p - 2, 4, 4))
+        pygame.draw.circle(sup, BRANCO, (cx, cy), 4)
+
+    elif subtipo == "MIRAGEM":
+        cor_barra = LILAS
+        alfa_m = 80 if getattr(i, "inv_fase", 0) == 1 else 235
+        camada_m = pygame.Surface((i.w + 20, i.h + 16), pygame.SRCALPHA)
+        mcx, mcy = (i.w + 20) // 2, (i.h + 16) // 2
+        losango = [(mcx, 2), (i.w + 18, mcy), (mcx, i.h + 14), (2, mcy)]
+        pygame.draw.polygon(camada_m, (95, 65, 195, alfa_m), losango)
+        pygame.draw.polygon(camada_m, (*CIANO, alfa_m), losango, 3)
+        pygame.draw.circle(camada_m, (*BRANCO, alfa_m), (mcx, mcy), 6)
+        sup.blit(camada_m, (cx - mcx, cy - mcy))
+
+    else:  # INTERCEPTOR
+        cor_barra = LARANJA
+        for lado in (-1, 1):
+            pygame.draw.polygon(
+                sup,
+                (155, 45, 75),
+                [
+                    (cx + lado * 16, i.top + 8),
+                    (cx + lado * 31, i.top - 4),
+                    (cx + lado * 24, i.bottom - 5),
+                ],
+            )
             pygame.draw.polygon(
                 sup,
                 AMARELO,
-                [(lado, i.centery - 18), (lado + 34 * ponta, i.y - 4), (lado, i.centery + 12)],
+                [
+                    (cx + lado * 16, i.top + 8),
+                    (cx + lado * 31, i.top - 4),
+                    (cx + lado * 24, i.bottom - 5),
+                ],
+                2,
             )
-            pygame.draw.line(
-                sup,
-                cor_ativa,
-                (lado, i.centery - 4),
-                (lado + 24 * ponta, i.centery - 4),
-                3,
-            )
-        for n in range(5):
-            pygame.draw.circle(
-                sup,
-                ROSA if fase2 and (n + t) % 2 else (AMARELO if (n + t) % 2 else BRANCO),
-                (i.x + 32 + n * 26, i.centery + 14),
-                6,
-            )
-        pygame.draw.circle(sup, BRANCO, (i.centerx, i.y + 12), 14)
-        pygame.draw.circle(sup, cor_ativa, (i.centerx, i.y + 14), 7)
-        pygame.draw.circle(sup, FUNDO, (i.centerx + (2 if t else -2), i.y + 14), 3)
-        pygame.draw.rect(sup, CINZA, (200, 62, 400, 8))
-        pygame.draw.rect(sup, cor_ativa, (200, 62, 400 * max(0, i.vida) // max(1, i.maxima), 8))
-        rotulo_chefe = f"{nome_c} [FASE 2]" if fase2 else nome_c
-        _texto(sup, estado["_fonte_pequena"], rotulo_chefe, BRANCO, (400, 52), maximo=420)
+        casco = [
+            (cx - 16, i.top + 2),
+            (cx + 16, i.top + 2),
+            (i.right - 2, cy),
+            (cx + 14, i.bottom - 2),
+            (cx - 14, i.bottom - 2),
+            (i.left + 2, cy),
+        ]
+        pygame.draw.polygon(sup, (65, 20, 55), casco)
+        pygame.draw.polygon(sup, LARANJA, casco, 3)
+        pygame.draw.rect(sup, ROXO, (cx - 12, i.top + 6, 24, 9), border_radius=3)
+        for ox in (-9, 9):
+            pygame.draw.rect(sup, CINZA, (cx + ox - 2, i.bottom - 3, 4, 7))
+            pygame.draw.rect(sup, AMARELO, (cx + ox - 1, i.bottom + 1, 2, 3))
+        raio_nucleo = max(4, int(7 * pulso))
+        pygame.draw.circle(sup, ROSA, (cx, cy + 3), raio_nucleo + 2)
+        pygame.draw.circle(sup, AMARELO, (cx, cy + 3), raio_nucleo)
+        pygame.draw.circle(sup, BRANCO, (cx, cy + 2), max(2, raio_nucleo // 2))
+
+    larg_barra = i.w
+    bx = i.x
+    by = i.y - 8
+    pygame.draw.rect(sup, (25, 28, 52), (bx, by, larg_barra, 5), border_radius=2)
+    frac = max(0.0, min(1.0, i.vida / max(1, i.maxima)))
+    if frac > 0:
+        pygame.draw.rect(sup, cor_barra, (bx, by, int(larg_barra * frac), 5), border_radius=2)
+    pygame.draw.rect(sup, BRANCO, (bx, by, larg_barra, 5), 1, border_radius=2)
+
+
+def _inimigo(sup, i):
+    t = pygame.time.get_ticks() // 250 % 2
+    if i.tipo == "CHEFE":
+        _desenhar_chefe(sup, i, t)
         return
 
     if i.tipo == "MINICHEFE":
-        pygame.draw.rect(sup, (95, 25, 55), i, border_radius=6)
-        pygame.draw.rect(sup, LARANJA, i.inflate(-8, -8), border_radius=4)
-        pygame.draw.rect(sup, AMARELO, i, 3, border_radius=6)
-        pygame.draw.rect(sup, CINZA, (i.x, i.y - 8, i.w, 4))
-        pygame.draw.rect(sup, ROSA, (i.x, i.y - 8, i.w * max(0, i.vida) // max(1, i.maxima), 4))
+        _desenhar_minichefe(sup, i)
         return
 
     if i.tipo == "CAMALEÃO":
@@ -1434,6 +1786,162 @@ def _inimigo(sup, i):
 
     for n in range(min(i.vida, 8) if i.maxima > 1 else 0):
         pygame.draw.rect(sup, VERDE, (x + n * 5, y - 8, 4, 3))
+
+
+def _desenhar_chefe(sup, i, t):
+    idx = getattr(i, "chefe_idx", 0)
+    fase2 = getattr(i, "fase_chefe", 1) == 2
+    nome_c, cor_c, cor_sec, _, _, _ = CHEFES[idx]
+    cor_ativa = AMARELO if fase2 else cor_c
+    cor_sec_ativa = ROSA if fase2 else cor_sec
+    escura = [c // 2 for c in cor_ativa]
+    cx, cy = i.centerx, i.centery
+
+    if idx == 0:  # VANGUARDA: cruzador pontiagudo com asas em seta
+        asas = [
+            (cx, i.top - 8),
+            (i.right + 16, cy - 6),
+            (i.right - 10, i.bottom),
+            (cx, cy + 12),
+            (i.left + 10, i.bottom),
+            (i.left - 16, cy - 6),
+        ]
+        pygame.draw.polygon(sup, escura, asas)
+        pygame.draw.polygon(sup, cor_ativa, asas, 4)
+        pygame.draw.polygon(sup, cor_sec_ativa, [(cx, i.top + 8), (cx + 28, cy + 4), (cx, i.bottom - 8), (cx - 28, cy + 4)])
+        pygame.draw.circle(sup, BRANCO, (cx, cy), 9)
+        pygame.draw.circle(sup, AMARELO if t else ROSA, (cx, cy), 4)
+
+    elif idx == 1:  # GORGONA: chassi orgânico/serpentino com tentáculos laterais
+        pygame.draw.ellipse(sup, escura, i)
+        pygame.draw.ellipse(sup, cor_ativa, i, 4)
+        for lado in (-1, 1):
+            for k in range(3):
+                ox = lado * (i.w // 2 + 6 + k * 8)
+                oy = cy - 12 + k * 12 + (4 if (k + t) % 2 else -4)
+                pygame.draw.circle(sup, cor_sec_ativa, (ox, oy), 7 - k)
+                pygame.draw.circle(sup, BRANCO, (ox, oy), 7 - k, 1)
+        pygame.draw.ellipse(sup, cor_sec_ativa, (cx - 32, i.top - 10, 64, 32))
+        pygame.draw.circle(sup, AMARELO, (cx - 12, cy), 6)
+        pygame.draw.circle(sup, AMARELO, (cx + 12, cy), 6)
+
+    elif idx == 2:  # TITA DE FERRO: fortaleza retangular com placas e canhões
+        corpo = i.inflate(10, -4)
+        pygame.draw.rect(sup, (45, 35, 30), corpo, border_radius=6)
+        pygame.draw.rect(sup, cor_ativa, corpo, 4, border_radius=6)
+        pygame.draw.rect(sup, cor_sec_ativa, (corpo.x + 14, corpo.y + 10, corpo.w - 28, 18), border_radius=3)
+        for ox in (-54, -22, 22, 54):
+            pygame.draw.rect(sup, CINZA, (cx + ox - 5, corpo.bottom - 4, 10, 14))
+            pygame.draw.rect(sup, AMARELO if t else LARANJA, (cx + ox - 3, corpo.bottom + 6, 6, 4))
+        pygame.draw.rect(sup, BRANCO, (cx - 14, cy + 6, 28, 12), 2)
+
+    elif idx == 3:  # ESPECTRO: manto fantasmagórico flutuante com núcleo etéreo
+        alfa = 135 if t else 225
+        camada = pygame.Surface((i.w + 36, i.h + 24), pygame.SRCALPHA)
+        mcx, mcy = (i.w + 36) // 2, (i.h + 24) // 2
+        manto = [
+            (mcx, 4),
+            (mcx + 76, mcy - 8),
+            (mcx + 62, mcy + 36),
+            (mcx + 30, mcy + 24),
+            (mcx, mcy + 40),
+            (mcx - 30, mcy + 24),
+            (mcx - 62, mcy + 36),
+            (mcx - 76, mcy - 8),
+        ]
+        pygame.draw.polygon(camada, (*cor_ativa, alfa), manto)
+        pygame.draw.polygon(camada, (*BRANCO, alfa), manto, 3)
+        pygame.draw.circle(camada, (*cor_sec_ativa, 240), (mcx, mcy), 14)
+        pygame.draw.circle(camada, (*BRANCO, 255), (mcx, mcy), 6)
+        sup.blit(camada, (cx - mcx, cy - mcy))
+
+    elif idx == 4:  # COLOSSO: couraça dupla em degraus e reatores
+        pygame.draw.rect(sup, escura, (i.x + 12, i.y - 10, i.w - 24, i.h + 14), border_radius=8)
+        pygame.draw.rect(sup, i, border_radius=8)
+        pygame.draw.rect(sup, cor_ativa, i, 4, border_radius=8)
+        pygame.draw.rect(sup, cor_sec_ativa, (i.x + 18, cy - 8, i.w - 36, 16), border_radius=4)
+        for lado in (-1, 1):
+            pygame.draw.circle(sup, CIANO if t else AZUL, (cx + lado * 56, cy), 12)
+            pygame.draw.circle(sup, BRANCO, (cx + lado * 56, cy), 12, 2)
+
+    elif idx == 5:  # HIDRA: corpo central com três cabeças
+        pygame.draw.ellipse(sup, escura, (cx - 46, cy - 8, 92, 46))
+        pygame.draw.ellipse(sup, cor_ativa, (cx - 46, cy - 8, 92, 46), 3)
+        for ox, oy, raio_cab in ((-56, i.top + 6, 16), (0, i.top - 8, 20), (56, i.top + 6, 16)):
+            pygame.draw.line(sup, cor_sec_ativa, (cx, cy + 8), (cx + ox, oy + raio_cab), 6)
+            pygame.draw.circle(sup, cor_ativa, (cx + ox, oy + raio_cab), raio_cab)
+            pygame.draw.circle(sup, BRANCO, (cx + ox, oy + raio_cab), raio_cab, 2)
+            pygame.draw.circle(sup, AMARELO, (cx + ox + (2 if t else -2), oy + raio_cab), 5)
+
+    elif idx == 6:  # SOBRECARGA: bobina elétrica com arcos de energia
+        pygame.draw.rect(sup, escura, i.inflate(-16, -6), border_radius=10)
+        pygame.draw.rect(sup, cor_ativa, i.inflate(-16, -6), 4, border_radius=10)
+        for r_anel, cor_anel in ((26, cor_sec_ativa), (38, AMARELO if t else ROSA)):
+            pygame.draw.ellipse(sup, cor_anel, (cx - r_anel, cy - 18, r_anel * 2, 36), 3)
+        pygame.draw.circle(sup, BRANCO, (cx, cy), 10)
+        pygame.draw.circle(sup, ROSA, (cx, cy), 5)
+
+    elif idx == 7:  # LEVIATA: casco longo abissal com barbatanas
+        casco = [
+            (cx, i.top - 10),
+            (i.right + 18, cy - 10),
+            (i.right + 6, i.bottom + 4),
+            (cx + 26, i.bottom - 6),
+            (cx, i.bottom + 10),
+            (cx - 26, i.bottom - 6),
+            (i.left - 6, i.bottom + 4),
+            (i.left - 18, cy - 10),
+        ]
+        pygame.draw.polygon(sup, (15, 45, 70), casco)
+        pygame.draw.polygon(sup, cor_ativa, casco, 4)
+        pygame.draw.ellipse(sup, cor_sec_ativa, (cx - 38, cy - 14, 76, 28), 3)
+        pygame.draw.circle(sup, CIANO, (cx, cy), 10)
+        pygame.draw.circle(sup, BRANCO, (cx, cy), 4)
+
+    elif idx == 8:  # ARQUONTE: coroa arcana com cristais flutuantes
+        coroa = [
+            (i.left + 8, i.bottom),
+            (i.left - 6, i.top - 6),
+            (cx - 36, cy - 6),
+            (cx, i.top - 18),
+            (cx + 36, cy - 6),
+            (i.right + 6, i.top - 6),
+            (i.right - 8, i.bottom),
+        ]
+        pygame.draw.polygon(sup, escura, coroa)
+        pygame.draw.polygon(sup, cor_ativa, coroa, 4)
+        for dx_c, dy_c in ((-62, -16), (62, -16), (0, -28)):
+            osc = -3 if t else 3
+            cristal = [
+                (cx + dx_c, cy + dy_c - 8 + osc),
+                (cx + dx_c + 8, cy + dy_c + osc),
+                (cx + dx_c, cy + dy_c + 8 + osc),
+                (cx + dx_c - 8, cy + dy_c + osc),
+            ]
+            pygame.draw.polygon(sup, cor_sec_ativa, cristal)
+            pygame.draw.polygon(sup, BRANCO, cristal, 1)
+        pygame.draw.circle(sup, AMARELO, (cx, cy + 4), 10)
+
+    else:  # SOBERANO DO VAZIO: núcleo estelar com anéis duplos e garras
+        for raio_o, cor_o in ((52, cor_sec_ativa), (38, cor_ativa), (22, AMARELO if t else ROSA)):
+            pygame.draw.circle(sup, cor_o, (cx, cy), raio_o, 3)
+        for lado in (-1, 1):
+            garra = [
+                (cx + lado * 42, cy - 14),
+                (cx + lado * 86, i.top - 8),
+                (cx + lado * 74, cy + 8),
+                (cx + lado * 48, cy + 14),
+            ]
+            pygame.draw.polygon(sup, (55, 15, 45), garra)
+            pygame.draw.polygon(sup, AMARELO, garra, 2)
+        pygame.draw.circle(sup, (20, 8, 35), (cx, cy), 15)
+        pygame.draw.circle(sup, BRANCO, (cx, cy), 7)
+
+    # Barra de vida e nome no topo (mantidos para qualquer chefe)
+    pygame.draw.rect(sup, CINZA, (200, 62, 400, 8))
+    pygame.draw.rect(sup, cor_ativa, (200, 62, 400 * max(0, i.vida) // max(1, i.maxima), 8))
+    rotulo_chefe = f"{nome_c} [FASE 2]" if fase2 else nome_c
+    _texto(sup, estado["_fonte_pequena"], rotulo_chefe, BRANCO, (400, 52), maximo=420)
 
 
 _temas_cenario = [

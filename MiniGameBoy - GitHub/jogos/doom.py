@@ -1,6 +1,7 @@
 import array
 import inspect
 import math
+from pathlib import Path
 import random
 import time
 import pygame
@@ -21,6 +22,7 @@ FOV = math.pi / 3
 TEX = 64
 NIVEIS = 12
 TOTAL_FASES = 25
+_PROJETO_DIR = Path(__file__).resolve().parent.parent
 
 # nome, fase que libera, dano, intervalo, alcance, cone, atinge todos, munição_inicial, raio_som
 ARMAS = [
@@ -350,16 +352,17 @@ fase_inicial = 1
 andares = []
 andar_idx = 0
 mapa = ["###", "#.#", "###"]
-portas = {}       # (cx, cy): 0.0..1.0
-escadas = {}      # (cx, cy): {"dir": "subir"|"descer", "dest_andar": int, "dest_pos": (nx, ny)}
+portas = {}
+escadas = {}
 lampadas = []
 luz_celula = {}
-props = []        # {"x", "y", "tipo", "solido", "raio", "explosivo", "vida", "ativo"}
+props = []
 x = y = 1.5
 angulo = 0.0
 lanterna_ligada = True
 _graficos = {}
 _sons = {}
+_cache_mascara = {}
 
 
 def _nome_jogador_ativo():
@@ -392,7 +395,6 @@ def normalizar_angulo(ang):
 
 
 def _prop_img(tipo):
-    """Objetos em 48x48 pixels, com volume, apoiados na base da imagem."""
     img = pygame.Surface((48, 48), pygame.SRCALPHA)
     R, E, L, P = pygame.draw.rect, pygame.draw.ellipse, pygame.draw.line, pygame.draw.polygon
     C = pygame.draw.circle
@@ -526,7 +528,7 @@ def _prop_img(tipo):
             E(img, (205, 90, 200), (a + 2, topo + 1, w - 6, 6))
             for _ in range(4):
                 R(img, (230, 255, 200), (a + s.randint(3, w - 4), topo + s.randint(2, 8), 2, 2))
-    else:  # TERMINAL
+    else:
         R(img, (70, 78, 95), (8, 8, 32, 25))
         R(img, (15, 45, 30), (11, 11, 26, 18))
         for b in range(14, 28, 4):
@@ -538,7 +540,7 @@ def _prop_img(tipo):
         R(img, (255, 60, 60), (35, 30, 3, 2))
 
     sorte = random.Random(7)
-    for _ in range(190):  # desgaste
+    for _ in range(190):
         a, b = sorte.randrange(48), sorte.randrange(48)
         c = img.get_at((a, b))
         if c.a:
@@ -598,7 +600,6 @@ def _celula_rota_bloqueada(cx, cy):
 
 
 def lancar_raio(ang):
-    """Algoritmo DDA com paredes, portas deslizantes e lances de escada."""
     dx, dy = math.cos(ang) or 1e-9, math.sin(ang) or 1e-9
     cx, cy = int(x), int(y)
     passo_x, passo_y = (1 if dx > 0 else -1), (1 if dy > 0 else -1)
@@ -654,7 +655,6 @@ def _pixel_art(linhas, paleta):
 
 
 def _textura_cenario(estilo, fase):
-    """Texturas distintas para Fábrica, Esgoto, Rua Apocalíptica, Mansão e Inferno."""
     sorte = random.Random(hash((estilo, fase // 5)))
     img = pygame.Surface((TEX, TEX))
     for b in range(TEX):
@@ -687,7 +687,7 @@ def _textura_cenario(estilo, fase):
                 elif u == 20 or v == 10:
                     cor = _limitar(cor, 0.65)
                 if a in (17, 18) and b < 30 + (a - 17) * 7:
-                    cor = (62, 104, 50)  # um único escorrido de limo
+                    cor = (62, 104, 50)
             elif estilo == "caverna":
                 onda_r = math.sin(a * 0.22 + b * 0.14) * 10 + math.cos(a * 0.11 - b * 0.25) * 8
                 cor = _limitar((84, 70, 58), 1.0 + onda_r / 90.0)
@@ -768,7 +768,6 @@ def _sombras(img):
 
 
 def _piso_grade(info, comp_corredor):
-    """Gera grade 32x32 do piso com canal único de esgoto fundo e rua única estreita."""
     estilo = info["estilo"]
     noite = info["noite_rua"]
     sorte = random.Random(hash((estilo, noite)))
@@ -813,14 +812,14 @@ def _fundo(info, largura, altura, comp_corredor):
     if info["teto_aberto"]:
         c_topo = (18, 12, 16) if info["noite_rua"] else (62, 42, 36)
         c_base = (58, 26, 22) if info["noite_rua"] else (138, 76, 48)
-        for y in range(meio):
-            t = y / max(1, meio - 1)
+        for y_l in range(meio):
+            t = y_l / max(1, meio - 1)
             cor = (
                 int(c_topo[0] + (c_base[0] - c_topo[0]) * t),
                 int(c_topo[1] + (c_base[1] - c_topo[1]) * t),
                 int(c_topo[2] + (c_base[2] - c_topo[2]) * t),
             )
-            teto.fill(cor, (0, y, largura, 1))
+            teto.fill(cor, (0, y_l, largura, 1))
         for n in range(18):
             nx = (n * 97) % largura
             ny = (n * 29) % max(1, meio - 14)
@@ -846,7 +845,6 @@ def _fundo(info, largura, altura, comp_corredor):
 
 
 def _poca(wx, wy, r, g, b):
-    """Poças arredondadas e irregulares sorteadas por casa do mapa."""
     cx, cy = int(wx), int(wy)
     sorte = (cx * 73856093 ^ cy * 19349663) & 1023
     if sorte % 5 > 1:
@@ -858,14 +856,13 @@ def _poca(wx, wy, r, g, b):
     if d > raio:
         return r, g, b
     if d > raio - 0.06:
-        return 92, 112, 42  # borda de lodo
+        return 92, 112, 42
     if -0.1 < dx + dy < -0.04 and d < raio * 0.7:
-        return 170, 220, 110  # reflexo
+        return 170, 220, 110
     return 48, 128 + int(d * 60), 40
 
 
 def _render_chao_perspectiva(chao, piso_grade, largura, altura_chao, horizonte, info, comp_corredor):
-    """Perspectiva de chão com corredor único estreito/comprido e canal de esgoto fundo."""
     if altura_chao < 4:
         return
     w = max(48, largura // 10)
@@ -884,22 +881,14 @@ def _render_chao_perspectiva(chao, piso_grade, largura, altura_chao, horizonte, 
     for linha in range(h):
         py_local = linha * 8 + 4
         dist_base = min(22.0, alt_total / (2.0 * max(4, py_local)))
-        for cx, cy in raios:
-            wx = x + cx * dist_base
-            wy = y + cy * dist_base
+        for cx_r, cy_r in raios:
+            wx = x + cx_r * dist_base
+            wy = y + cy_r * dist_base
             dist_uso = dist_base
             if estilo == "caverna":
-                # Mapeia a largura real do corredor estreito (ex.: 7 colunas) para uma única faixa central
                 rel_x = (wx - larg_corredor / 2.0) / max(1.0, larg_corredor / 2.0)
                 gx = max(0, min(31, int(16.0 + rel_x * 15.0)))
                 gy = int(wy * 4.0) & 31
-                if estilo == "esgoto" and 13 <= gx <= 18:
-                    dist_uso = min(22.0, dist_base * 1.38 + 1.4)
-                    wx = x + cx * dist_uso
-                    wy = y + cy * dist_uso
-                    rel_x = (wx - larg_corredor / 2.0) / max(1.0, larg_corredor / 2.0)
-                    gx = max(0, min(31, int(16.0 + rel_x * 15.0)))
-                    gy = int(wy * 4.0) & 31
             else:
                 gx = int(wx * 32) & 31
                 gy = int(wy * 32) & 31
@@ -924,7 +913,6 @@ def escrever_central(tela, texto, fonte, cor, cx, cy):
     tela.blit(imagem, imagem.get_rect(center=(cx, cy)))
 
 
-# ---------------- SOM ----------------
 def _som(duracao, freq, fim, ruido, forca=0.5):
     taxa, _, canais = pygame.mixer.get_init()
     amostras = array.array("h")
@@ -977,7 +965,6 @@ def _ambiente(ligar):
             _sons["ambiente"].play(loops=-1)
 
 
-# ---------------- GERAÇÃO DE FASE E ANDARES ----------------
 def _gerar_andar_unico(fase, info, idx_andar, total_andares):
     estilo = info["estilo"]
     cor_lamp = info["cor_lamp"]
@@ -1004,7 +991,6 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
         })
         return idx
 
-    # 1) ESGOTO: formato labirinto com salas, corredores, portas e lâmpadas
     if estilo == "esgoto":
         lado = min(31, 21 + (fase - 6))
         if lado % 2 == 0:
@@ -1043,22 +1029,22 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
         pendentes = set(range(1, len(salas)))
 
         def ligar_esgoto(ax, ay, bx, by):
-            cx, cy = ax, ay
+            cx_p, cy_p = ax, ay
             passos_c = []
             ordem = [(0, 1), (1, 0)] if random.random() < 0.5 else [(1, 0), (0, 1)]
             for eixo, _ in ordem:
                 if eixo == 0:
-                    while cx != bx:
-                        cx += 1 if bx > cx else -1
-                        if grade[cy][cx] == "#":
-                            grade[cy][cx] = "."
-                            passos_c.append((cx, cy))
+                    while cx_p != bx:
+                        cx_p += 1 if bx > cx_p else -1
+                        if grade[cy_p][cx_p] == "#":
+                            grade[cy_p][cx_p] = "."
+                            passos_c.append((cx_p, cy_p))
                 else:
-                    while cy != by:
-                        cy += 1 if by > cy else -1
-                        if grade[cy][cx] == "#":
-                            grade[cy][cx] = "."
-                            passos_c.append((cx, cy))
+                    while cy_p != by:
+                        cy_p += 1 if by > cy_p else -1
+                        if grade[cy_p][cx_p] == "#":
+                            grade[cy_p][cx_p] = "."
+                            passos_c.append((cx_p, cy_p))
             if passos_c:
                 mx, my = passos_c[len(passos_c) // 2]
                 idx_c = criar_lampada(mx + 0.5, my + 0.5, 4.4, random.random() < 0.20)
@@ -1097,7 +1083,6 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
 
         return grade, salas, novas_portas, lista_lampadas, mapa_luz
 
-    # 2) CAVERNA: gruta orgânica com túneis sinuosos, clareiras irregulares e tochas nas paredes
     if estilo == "caverna":
         lado = min(35, 23 + (fase - 11))
         if lado % 2 == 0:
@@ -1112,33 +1097,31 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
                         grade[ry][rx] = "."
 
         def escavar_tunel_sinuoso(ax, ay, bx, by):
-            cx, cy = float(ax), float(ay)
+            cx_p, cy_p = float(ax), float(ay)
             passos_t = []
             ang_atual = math.atan2(by - ay, bx - ax)
             for _ in range(lado * lado):
-                ix, iy = int(round(cx)), int(round(cy))
+                ix, iy = int(round(cx_p)), int(round(cy_p))
                 if 1 <= ix < lado - 1 and 1 <= iy < lado - 1:
                     if grade[iy][ix] == "#":
                         grade[iy][ix] = "."
                         passos_t.append((ix, iy))
-                    # Pequena largura irregular em trechos para parecer rocha escavada
                     if random.random() < 0.35:
                         lx = max(1, min(lado - 2, ix + random.choice((-1, 0, 1))))
                         ly = max(1, min(lado - 2, iy + random.choice((-1, 0, 1))))
                         if grade[ly][lx] == "#":
                             grade[ly][lx] = "."
                             passos_t.append((lx, ly))
-                dist_alvo = math.hypot(bx - cx, by - cy)
+                dist_alvo = math.hypot(bx - cx_p, by - cy_p)
                 if dist_alvo < 1.2:
                     break
-                ang_meta = math.atan2(by - cy, bx - cx)
+                ang_meta = math.atan2(by - cy_p, bx - cx_p)
                 desvio = math.sin(len(passos_t) * 0.45) * 0.55 + random.uniform(-0.45, 0.45)
                 ang_atual = normalizar_angulo(ang_meta + desvio * min(1.0, dist_alvo / 6.0))
-                cx = max(1.0, min(lado - 2.0, cx + math.cos(ang_atual) * 0.75))
-                cy = max(1.0, min(lado - 2.0, cy + math.sin(ang_atual) * 0.75))
+                cx_p = max(1.0, min(lado - 2.0, cx_p + math.cos(ang_atual) * 0.75))
+                cy_p = max(1.0, min(lado - 2.0, cy_p + math.sin(ang_atual) * 0.75))
             return passos_t
 
-        # Área inicial segura em (1..5, 1..5) e clareiras naturais espalhadas
         abrir_bolsao(3.0, 3.0, 2.2)
         idx_ini = criar_lampada(3.0, 3.0, 5.2, False)
         for ry in range(1, 6):
@@ -1187,7 +1170,6 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
             conectadas.add(k)
             pendentes.remove(k)
 
-        # Deixa alguns "pilares de rocha" internos isolados para quebra visual natural
         for ry in range(3, lado - 3):
             for rx in range(3, lado - 3):
                 if grade[ry][rx] == "." and math.hypot(rx + 0.5 - 3.0, ry + 0.5 - 3.0) > 4.0:
@@ -1200,7 +1182,6 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
 
         return grade, salas, {}, lista_lampadas, mapa_luz
 
-    # 3) DEMAIS TEMAS (FÁBRICA, MANSÃO, INFERNO)
     lado = min(33, 19 + (fase - 1))
     if lado % 2 == 0:
         lado += 1
@@ -1252,22 +1233,22 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
     pendentes = set(range(1, len(salas)))
 
     def cavar_corredor(ax, ay, bx, by):
-        cx, cy = ax, ay
+        cx_p, cy_p = ax, ay
         passos_corr = []
         ordem = [(0, 1), (1, 0)] if random.random() < 0.5 else [(1, 0), (0, 1)]
         for eixo, _ in ordem:
             if eixo == 0:
-                while cx != bx:
-                    cx += 1 if bx > cx else -1
-                    if grade[cy][cx] == "#":
-                        grade[cy][cx] = "."
-                        passos_corr.append((cx, cy))
+                while cx_p != bx:
+                    cx_p += 1 if bx > cx_p else -1
+                    if grade[cy_p][cx_p] == "#":
+                        grade[cy_p][cx_p] = "."
+                        passos_corr.append((cx_p, cy_p))
             else:
-                while cy != by:
-                    cy += 1 if by > cy else -1
-                    if grade[cy][cx] == "#":
-                        grade[cy][cx] = "."
-                        passos_corr.append((cx, cy))
+                while cy_p != by:
+                    cy_p += 1 if by > cy_p else -1
+                    if grade[cy_p][cx_p] == "#":
+                        grade[cy_p][cx_p] = "."
+                        passos_corr.append((cx_p, cy_p))
         if passos_corr:
             mx, my = passos_corr[len(passos_corr) // 2]
             idx_c = criar_lampada(mx + 0.5, my + 0.5, 3.6, random.random() < 0.35)
@@ -1313,7 +1294,6 @@ def _gerar_andar_unico(fase, info, idx_andar, total_andares):
 
 
 def _gerar_props_andar(grade, estilo, rng):
-    """Cria objetos em pixel art com colisão circular justa."""
     altura_m = len(grade)
     largura_m = len(grade[0])
     livres = [
@@ -1326,14 +1306,14 @@ def _gerar_props_andar(grade, estilo, rng):
     lista_props = []
 
     def pode_colocar(px, py):
-        cx, cy = int(px), int(py)
-        if grade[cy][cx] not in (".", "C"):
+        cx_p, cy_p = int(px), int(py)
+        if grade[cy_p][cx_p] not in (".", "C"):
             return False
         if any(math.hypot(p["x"] - px, p["y"] - py) < 1.1 for p in lista_props):
             return False
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            if 0 <= cx + dx < largura_m and 0 <= cy + dy < altura_m:
-                if grade[cy + dy][cx + dx] in ("D", "S", "=", "~"):
+            if 0 <= cx_p + dx < largura_m and 0 <= cy_p + dy < altura_m:
+                if grade[cy_p + dy][cx_p + dx] in ("D", "S", "=", "~"):
                     return False
         return True
 
@@ -1410,10 +1390,10 @@ def _gerar_props_andar(grade, estilo, rng):
         if not pode_colocar(px, py):
             continue
         tipo, solido, raio, explosivo, vida, tam = rng.choice(specs)
-        # só bloqueia o caminho em área aberta, nunca em corredor
         solido = solido and all(
             grade[int(py) + dy][int(px) + dx] in (".", "C")
-            for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+            for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+        )
         lista_props.append({
             "x": px,
             "y": py,
@@ -1430,7 +1410,6 @@ def _gerar_props_andar(grade, estilo, rng):
 
 
 def _conectar_escadas_andares(lista_andares):
-    """Cria escadas reais entre 2 andares na Fábrica e na Mansão."""
     if len(lista_andares) < 2:
         return
     a0, a1 = lista_andares[0], lista_andares[1]
@@ -1826,7 +1805,6 @@ def disparar():
         if prop.get("ativo", True):
             d_p = math.hypot(prop["x"] - x, prop["y"] - y)
             dif_p = abs(normalizar_angulo(math.atan2(prop["y"] - y, prop["x"] - x) - angulo))
-            # acerta só se a mira estiver sobre o desenho do objeto
             largura_alvo = min(0.18, 0.09 / max(0.4, d_p)) + (cone * 0.25 if todos else 0)
             if d_p < alcance and dif_p < largura_alvo and not caminho_bloqueado(x, y, prop["x"], prop["y"]):
                 prop["vida"] -= dano
@@ -1856,10 +1834,10 @@ def _rotas():
     if inicio == a_atual["celula"]:
         return
     a_atual["celula"], dist, fila = inicio, {inicio: 0}, [inicio]
-    for cx, cy in fila:
-        for p in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
-            if p not in dist and not _celula_rota_bloqueada(*p) and dist[(cx, cy)] < 26:
-                dist[p] = dist[(cx, cy)] + 1
+    for cx_p, cy_p in fila:
+        for p in ((cx_p + 1, cy_p), (cx_p - 1, cy_p), (cx_p, cy_p + 1), (cx_p, cy_p - 1)):
+            if p not in dist and not _celula_rota_bloqueada(*p) and dist[(cx_p, cy_p)] < 26:
+                dist[p] = dist[(cx_p, cy_p)] + 1
                 fila.append(p)
     a_atual["rotas"] = dist
 
@@ -2087,7 +2065,6 @@ def atualizar(dt):
         _ambiente(False)
 
 
-# ---------------- CONTROLES ----------------
 def tratar_evento(evento):
     global tela_jogo, cursor, voltar, fase_inicial, lanterna_ligada
     if evento.type == pygame.QUIT:
@@ -2193,7 +2170,6 @@ def iniciar():
     tela_jogo, cursor = "menu", 0
 
 
-# ---------------- SPRITES E DESENHO ----------------
 ORDEM_SPRITES = [
     "OLHO", "BESTA", "TANQUE", "ZUMBI", "BOMBA", "CEIFADOR",
     "SOLDADO", "ESCUDEIRO", "DRONE", "CEREBRO", "GARGULA",
@@ -2203,9 +2179,9 @@ VOADORES = ("OLHO", "BOMBA", "FANTASMA", "JATO")
 
 
 def _sprites_imagem(tipo):
+    caminho_sprite = _PROJETO_DIR / "assets" / "imagens" / "monstros.png"
     try:
-        caminho = __file__.replace("\\", "/").rsplit("/", 2)[0]
-        folha = pygame.image.load(caminho + "/assets/imagens/monstros.png").convert_alpha()
+        folha = pygame.image.load(str(caminho_sprite)).convert_alpha()
         parado = folha.subsurface((ORDEM_SPRITES.index(tipo) * 128, 0, 128, 128)).copy()
         passo = pygame.Surface((128, 128), pygame.SRCALPHA)
         passo.blit(parado, (0, -3))
@@ -2219,9 +2195,13 @@ def _sprites_imagem(tipo):
 
 
 def _mascara_lanterna(largura, altura, ativa, info):
-    """Máscara de visão com lâmpadas e lanterna."""
+    chave_m = (largura, altura, ativa, info["estilo"], info["noite_rua"])
+    if chave_m in _cache_mascara:
+        return _cache_mascara[chave_m]
     if info["estilo"] == "rua" and not info["noite_rua"] and not lanterna_ligada:
-        return pygame.Surface((largura, altura), pygame.SRCALPHA)
+        sup = pygame.Surface((largura, altura), pygame.SRCALPHA)
+        _cache_mascara[chave_m] = sup
+        return sup
     img = pygame.Surface((100, 70), pygame.SRCALPHA)
     if info["noite_rua"]:
         raio = 0.25 if ativa else 0.05
@@ -2241,7 +2221,9 @@ def _mascara_lanterna(largura, altura, ativa, info):
             d = math.hypot((a - 50) / 50, (b - 35) / 35)
             p = max(0.0, min(1.0, (d - raio) * 1.7))
             img.set_at((a, b), (0, 0, 0, int(centro + (borda - centro) * p)))
-    return pygame.transform.smoothscale(img, (largura, altura))
+    escalada = pygame.transform.smoothscale(img, (largura, altura))
+    _cache_mascara[chave_m] = escalada
+    return escalada
 
 
 def _preparar(largura, altura):

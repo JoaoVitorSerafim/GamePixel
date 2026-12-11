@@ -1,6 +1,8 @@
-
-import pygame
+import array
+import math
+import os
 import random
+import pygame
 from sistemas.recordes import carregar_ranking, registrar_pontuacao, carregar_recorde
 
 
@@ -31,6 +33,15 @@ PECAS = [
     {"forma": [[1, 1, 0], [0, 1, 1]], "cor": (255, 70, 130)}
 ]
 
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJETO_DIR = os.path.abspath(os.path.join(_BASE_DIR, ".."))
+
+CAMINHOS_MUSICA_JOGO = [
+    os.path.join(_PROJETO_DIR, "musicas", "tetris_jogo.ogg"),
+    os.path.join(_PROJETO_DIR, "musicas", "tetris_jogo.mp3"),
+    os.path.join(_PROJETO_DIR, "musicas", "jogo.ogg"),
+    os.path.join(_PROJETO_DIR, "musicas", "jogo.mp3"),
+]
 
 # VARIÁVEIS GLOBAIS
 tabuleiro = None
@@ -49,7 +60,6 @@ nivel = 1
 fase = "menu"
 ultimo_movimento = 0
 
-
 animacao_linhas = False
 linhas_completas = []
 inicio_animacao_linhas = 0
@@ -58,6 +68,113 @@ destrocos = []
 
 texto_pontuacao = None
 tempo_texto_pontuacao = 0
+
+# ÁUDIO (SFX + MÚSICA NO JOGO)
+_sons = {}
+_rng_som = random.Random(2026)
+mudo = False
+musica_no_jogo = True
+_faixa_atual = None
+
+
+def _sintetizar_som(duracao, freq_ini, freq_fim, ruido=0.0, forca=0.4, onda="quadrada"):
+    init = pygame.mixer.get_init()
+    if not init or init[1] != -16:
+        return None
+    taxa, _, canais = init
+    amostras = array.array("h")
+    fase_onda = 0.0
+    n = max(1, int(taxa * duracao))
+    for i in range(n):
+        p = i / max(1, n)
+        freq = freq_ini + (freq_fim - freq_ini) * p
+        fase_onda += math.tau * freq / taxa
+        if onda == "quadrada":
+            base = 1.0 if math.sin(fase_onda) >= 0 else -1.0
+        elif onda == "serra":
+            base = 2.0 * ((fase_onda / math.tau) % 1.0) - 1.0
+        else:
+            base = math.sin(fase_onda)
+        v = base * (1.0 - ruido) + _rng_som.uniform(-1.0, 1.0) * ruido
+        ataque = min(1.0, i / max(1, min(160, n // 4)))
+        decair = min(1.0, (n - i) / max(1, n * 0.7))
+        amostra = int(max(-32767, min(32767, v * ataque * decair * forca * 32000)))
+        amostras.extend([amostra] * canais)
+    return pygame.mixer.Sound(buffer=amostras.tobytes())
+
+
+def _criar_sons():
+    if _sons or not pygame.mixer.get_init() or pygame.mixer.get_init()[1] != -16:
+        return
+    receita = {
+        "mover": (0.04, 340, 260, 0.0, 0.20, "quadrada"),
+        "girar": (0.06, 420, 660, 0.0, 0.25, "quadrada"),
+        "guarda": (0.09, 520, 360, 0.0, 0.28, "seno"),
+        "fixar": (0.07, 190, 95, 0.25, 0.30, "serra"),
+        "linha": (0.22, 520, 1040, 0.05, 0.42, "quadrada"),
+        "tetris": (0.36, 440, 1320, 0.08, 0.50, "quadrada"),
+        "game_over": (0.45, 280, 65, 0.20, 0.46, "serra"),
+    }
+    for chave, args in receita.items():
+        som = _sintetizar_som(*args)
+        if som is not None:
+            _sons[chave] = som
+
+
+def _tocar_som(chave, volume=0.45):
+    if mudo:
+        return
+    if not _sons:
+        _criar_sons()
+    som = _sons.get(chave)
+    if som is not None:
+        som.set_volume(max(0.0, min(1.0, volume)))
+        som.play()
+
+
+def _encontrar_arquivo(caminhos):
+    for caminho in caminhos:
+        if os.path.isfile(caminho):
+            return caminho
+    return None
+
+
+def _atualizar_musica():
+    global _faixa_atual
+    if not pygame.mixer.get_init():
+        return
+
+    if mudo or fase == "menu" or not musica_no_jogo:
+        pygame.mixer.music.stop()
+        _faixa_atual = None
+        return
+
+    if fase in ("jogando", "pausado"):
+        alvo = _encontrar_arquivo(CAMINHOS_MUSICA_JOGO)
+    else:
+        alvo = _faixa_atual
+
+    if alvo is None:
+        pygame.mixer.music.stop()
+        _faixa_atual = None
+        return
+
+    if alvo != _faixa_atual:
+        try:
+            pygame.mixer.music.load(alvo)
+            pygame.mixer.music.set_volume(0.38)
+            pygame.mixer.music.play(-1)
+            _faixa_atual = alvo
+        except pygame.error:
+            _faixa_atual = None
+            return
+
+    if fase == "pausado":
+        pygame.mixer.music.pause()
+    else:
+        pygame.mixer.music.unpause()
+        if not pygame.mixer.music.get_busy():
+            pygame.mixer.music.play(-1)
 
 
 # TABULEIRO
@@ -102,6 +219,7 @@ def guardar_peca():
     peca_atual["y"] = 0
 
     pode_guardar = False
+    _tocar_som("guarda", 0.30)
 
 
 # MOVIMENTAÇÃO
@@ -151,6 +269,7 @@ def rotacionar_peca(tabuleiro, peca):
 
     if pode_mover(tabuleiro, peca, 0, 0, nova_forma):
         peca["forma"] = nova_forma
+        _tocar_som("girar", 0.25)
         return True
 
     return False
@@ -167,6 +286,7 @@ def fixar_peca(tabuleiro, peca):
 
                 if 0 <= py < LINHAS:
                     tabuleiro[py][px] = peca["cor"]
+    _tocar_som("fixar", 0.28)
 
 
 # PONTUAÇÃO E NÍVEL
@@ -247,6 +367,7 @@ def encerrar_partida():
 
     recorde = carregar_recorde("tetris")
     fase = "fim"
+    _tocar_som("game_over", 0.48)
 
 
 # EFEITOS DE DESTRUIÇÃO
@@ -492,17 +613,20 @@ def preparar_partida():
     ultimo_movimento = pygame.time.get_ticks()
 
     fase = "jogando"
+    _atualizar_musica()
 
 
 def iniciar():
 
     global fase
 
+    _criar_sons()
     pygame.key.set_repeat(180, 70)
 
     preparar_partida()
 
     fase = "menu"
+    _atualizar_musica()
 
 
 # ATUALIZAÇÃO DO JOGO
@@ -533,7 +657,6 @@ def atualizar_jogo():
 
         recorde = max(recorde, pontuacao)
 
-        nivel_anterior = nivel
         nivel = atualizar_nivel(linhas_totais)
 
         texto_pontuacao = f"+{pontos_ganhos}"
@@ -582,6 +705,7 @@ def atualizar_jogo():
 
         animacao_linhas = True
         inicio_animacao_linhas = agora
+        _tocar_som("tetris" if len(linhas_completas) >= 4 else "linha", 0.45)
 
         return
 
@@ -602,9 +726,19 @@ def atualizar_jogo():
 def tratar_evento(evento):
 
     global fase, ultimo_movimento
-    global pontuacao
+    global pontuacao, mudo, musica_no_jogo
 
     if evento.type != pygame.KEYDOWN:
+        return
+
+    if evento.key == pygame.K_m:
+        mudo = not mudo
+        _atualizar_musica()
+        return
+
+    if evento.key == pygame.K_n:
+        musica_no_jogo = not musica_no_jogo
+        _atualizar_musica()
         return
 
     # MENU
@@ -613,6 +747,7 @@ def tratar_evento(evento):
         if evento.key == pygame.K_RETURN:
             fase = "jogando"
             ultimo_movimento = pygame.time.get_ticks()
+            _atualizar_musica()
 
         return
 
@@ -624,6 +759,7 @@ def tratar_evento(evento):
 
         elif evento.key == pygame.K_ESCAPE:
             fase = "menu"
+            _atualizar_musica()
 
         return
 
@@ -632,10 +768,12 @@ def tratar_evento(evento):
 
         if fase == "jogando":
             fase = "pausado"
+            _atualizar_musica()
 
         elif fase == "pausado":
             fase = "jogando"
             ultimo_movimento = pygame.time.get_ticks()
+            _atualizar_musica()
 
         return
 
@@ -647,10 +785,12 @@ def tratar_evento(evento):
 
     # MOVIMENTAÇÃO
     if evento.key in (pygame.K_LEFT, pygame.K_a):
-        mover_peca(tabuleiro, peca_atual, -1, 0)
+        if mover_peca(tabuleiro, peca_atual, -1, 0):
+            _tocar_som("mover", 0.20)
 
     elif evento.key in (pygame.K_RIGHT, pygame.K_d):
-        mover_peca(tabuleiro, peca_atual, 1, 0)
+        if mover_peca(tabuleiro, peca_atual, 1, 0):
+            _tocar_som("mover", 0.20)
 
     elif evento.key in (pygame.K_DOWN, pygame.K_s):
 
@@ -666,11 +806,11 @@ def tratar_evento(evento):
         guardar_peca()
 
 
-
 # TELA PRINCIPAL
 def desenhar(tela, fonte_titulo, fonte_pixel, fonte_pequena):
 
     tela.fill(FUNDO)
+    _atualizar_musica()
 
     largura_tela, altura_tela = tela.get_size()
 
@@ -694,7 +834,6 @@ def desenhar(tela, fonte_titulo, fonte_pixel, fonte_pequena):
     # ATUALIZAÇÃO
     if fase == "jogando":
         atualizar_jogo()
-
 
     # TABULEIRO
     pygame.draw.rect(
@@ -884,7 +1023,6 @@ def desenhar(tela, fonte_titulo, fonte_pixel, fonte_pequena):
             largura_tela // 2, 345
         )
 
-
     # PAUSADO
     elif fase == "pausado":
 
@@ -932,4 +1070,3 @@ def desenhar(tela, fonte_titulo, fonte_pixel, fonte_pequena):
             fonte_pequena, AZUL,
             largura_tela // 2, 395
         )
-
